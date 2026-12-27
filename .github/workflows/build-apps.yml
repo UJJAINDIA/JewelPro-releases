@@ -26,7 +26,7 @@ jobs:
       matrix:
         include:
           - { target: win, os: windows-latest }
-          - { target: mac, os: macos-latest }
+          - { target: mac, os: macos-15-intel } # makes both Mac versions; the Apple-chip runners have long queues
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -53,6 +53,15 @@ jobs:
 
       - name: Build
         run: bash .github/scripts/build-desktop.sh ${{ matrix.target }} "$RUNNER_TEMP/out"
+
+      - name: Check the Mac apps
+        if: matrix.target == 'mac'
+        run: |
+          for app in nativephp/electron/dist/mac*/*.app; do
+            echo "$app"; lipo -archs "$app/Contents/MacOS/"*
+          done
+          # An Apple-chip Mac refuses an app without at least a local signature.
+          codesign --verify --verbose nativephp/electron/dist/mac-arm64/*.app
 
       # Install the last release, start it, install the new one over it and start that:
       # it must open and keep using the same data folder.
