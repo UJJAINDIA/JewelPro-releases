@@ -4,29 +4,33 @@ on:
     branches: [runner-check]
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 jobs:
-  look:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-15-intel, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    defaults:
-      run:
-        shell: bash
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - run: npm init -y && npm i electron@45 --no-audit --no-fund
-      - if: runner.os == 'Linux'
-        run: sudo chmod a+rw /dev/ttyS* ; ls -la /dev/ttyS*; xvfb-run -a npx electron --no-sandbox main.js
-      - if: runner.os != 'Linux'
-        run: npx electron main.js
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Measure-Command { powershell -NoProfile -Command "Get-CimInstance Win32_Printer | Select Name,WorkOffline,PrinterStatus,Default,PortName,DriverName | ConvertTo-Json -Compress" | Out-Host } | Select TotalSeconds
-          powershell -NoProfile -Command "Get-CimInstance Win32_PnPEntity | Where-Object { `$_.PNPClass -in 'Ports','USB','HIDClass','Keyboard','Printer' } | Select Name,PNPClass,Manufacturer,PNPDeviceID | ConvertTo-Json -Compress"
-      - if: runner.os == 'macOS'
-        run: |
-          sudo lpadmin -p HP_Test -E -v ipp://127.0.0.1:9/x -m drv:///sample.drv/generic.ppd; lpstat -p -d; lpstat -l -p; LC_ALL=C lpstat -v; ls /dev/cu.*; time system_profiler SPUSBDataType -json | head -60
+      - uses: actions/checkout@v4
+        with: { ref: packages, path: p }
+      - run: |
+          mkdir win && cat p/parts/win.tar.xz.* > w.tar.xz && 7z x -so w.tar.xz | tar xf - -C win
+          EXE=$(ls win/app/*.exe | head -1); "$EXE" --remote-debugging-port=9222 > app.log 2>&1 &
+          node look.mjs
+          R=win/app/resources/build; "$R/php/php.exe" look.php "$PWD/$R/app"
+  mac:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: packages, path: p }
+      - run: |
+          mkdir x64 && cat p/parts/mac-x64.tar.xz.* | tar xJf - -C x64; A="x64/UjjaGold ERP.app/Contents"
+          codesign --force --deep --sign - "x64/UjjaGold ERP.app"
+          "$A/MacOS/UjjaGold ERP" --remote-debugging-port=9222 > app.log 2>&1 &
+          node look.mjs
+          sudo lpadmin -p HP_Test -D "HP Laser Test" -E -v ipp://127.0.0.1:9/x -m drv:///sample.drv/generic.ppd || true
+          "$A/Resources/build/php/php" look.php "$PWD/$A/Resources/build/app"
