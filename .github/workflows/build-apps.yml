@@ -1,0 +1,122 @@
+name: Build apps
+
+# Builds the UjjaGold ERP Windows installer and Mac apps and publishes them as one release.
+# The release stays a draft until both are ready, so downloads and automatic updates never see half of it.
+# Never add a pull_request trigger: this workflow can read the private source.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-apps.yml', 'BUILD']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apps
+  cancel-in-progress: false
+
+env:
+  APP_VERSION: 1.1.${{ github.run_number }}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - { target: win, os: windows-latest }
+          - { target: mac, os: macos-15-intel } # makes both Mac versions; the Apple-chip runners have long queues
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Get the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UJJAINDIA/JewelPro
+          ref: main
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, pdo, pdo_sqlite, sqlite3, gd, zip, exif, intl, curl, fileinfo
+          coverage: none
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build
+        run: bash .github/scripts/build-desktop.sh ${{ matrix.target }} "$RUNNER_TEMP/out"
+
+      - name: Check the Mac apps
+        if: matrix.target == 'mac'
+        run: |
+          for app in nativephp/electron/dist/mac*/*.app; do
+            echo "$app"; lipo -archs "$app/Contents/MacOS/"*
+          done
+          # An Apple-chip Mac refuses an app without at least a local signature.
+          codesign --verify --verbose nativephp/electron/dist/mac-arm64/*.app
+
+      # Install the last release, start it, install the new one over it and start that:
+      # it must open and keep using the same data folder.
+      - name: Try the update on Windows
+        if: matrix.target == 'win'
+        shell: pwsh
+        run: |
+          $old = "$env:RUNNER_TEMP\old.exe"
+          Invoke-WebRequest "https://github.com/UJJAINDIA/JewelPro-releases/releases/latest/download/JewelPro-Windows-Setup.exe" -OutFile $old
+          $db = "$env:APPDATA\jewelpro\database\database.sqlite"
+          function Start-Installed($setup) {
+            Start-Process $setup -ArgumentList '/S' -Wait
+            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter *.exe | Where-Object { $_.Name -match '^(jewelpro|ujjagold-erp)\.exe$' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $exe) { throw "The app is not installed" }
+            Write-Host "Starting $($exe.FullName)"
+            Start-Process $exe.FullName
+            Start-Sleep 60
+            if (-not (Get-Process php -ErrorAction SilentlyContinue)) { throw "The app did not start" }
+            Get-Process php, jewelpro, ujjagold-erp -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 5
+          }
+          Start-Installed $old
+          if (-not (Test-Path $db)) { throw "The last release has no database at $db" }
+          $made = (Get-Item $db).CreationTimeUtc
+          Start-Installed "$env:RUNNER_TEMP\out\JewelPro-Windows-Setup.exe"
+          if ((Get-Item $db).CreationTimeUtc -ne $made) { throw "The database was replaced" }
+          if (Test-Path "$env:APPDATA\ujjagold-erp\database") { throw "The new version uses another data folder" }
+          php -r '$c = (new PDO("sqlite:".$argv[1]))->query("SELECT COUNT(*) FROM migrations WHERE migration LIKE ''%event_posts%''")->fetchColumn(); echo "New tables: $c\n"; exit($c ? 0 : 1);' $db
+          if ($LASTEXITCODE) { throw "The database was not updated" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apps-${{ matrix.target }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        run: |
+          ls -la out
+          for f in latest.yml JewelPro-Windows-Setup.exe JewelPro-Mac-AppleChip.dmg JewelPro-Mac-Intel.dmg; do test -s "out/$f"; done
+          gh release create "v$APP_VERSION" out/* --draft --title "$APP_VERSION" --notes "UjjaGold ERP offline app for Windows and Mac."
+          gh release edit "v$APP_VERSION" --draft=false --latest
