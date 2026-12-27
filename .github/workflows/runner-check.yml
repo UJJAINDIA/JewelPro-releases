@@ -1,65 +1,32 @@
-name: Print check
+name: Hardware check
 on:
   push:
     branches: [runner-check]
 permissions:
   contents: read
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 20
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '22' }
-      - shell: pwsh
+      - run: npm init -y && npm i electron@45 --no-audit --no-fund
+      - if: runner.os == 'Linux'
+        run: sudo chmod a+rw /dev/ttyS* ; ls -la /dev/ttyS*; xvfb-run -a npx electron --no-sandbox main.js
+      - if: runner.os != 'Linux'
+        run: npx electron main.js
+      - if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          Start-Service Spooler
-          $pdf = 'Microsoft Print To PDF'
-          Get-PrinterDriver | Select-Object Name | Out-Host
-          Add-PrinterPort -Name 'C:\printed.pdf'
-          foreach ($n in 'HP LaserJet Test','Canon Test','Epson Receipt Test','Zebra Label Test') { try { Add-Printer -Name $n -DriverName $pdf -PortName 'C:\printed.pdf' } catch { Write-Host "$n $_" } }
-          Get-Printer | Format-Table Name, DriverName, PortName | Out-Host
-          Invoke-WebRequest "https://github.com/UJJAINDIA/JewelPro-releases/releases/latest/download/JewelPro-Windows-Setup.exe" -OutFile s.exe
-          Start-Process .\s.exe -ArgumentList '/S' -Wait
-          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter *.exe | Where-Object { $_.Name -match '^(jewelpro|ujjagold-erp)\.exe$' } | Select-Object -First 1
-          Start-Process $exe.FullName -ArgumentList '--remote-debugging-port=9222'
-          Start-Sleep 60
-          node cdp.mjs
-          Start-Sleep 10
-          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
-          function Shot($f) { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $i=New-Object System.Drawing.Bitmap $b.Width,$b.Height; [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0,0,0,0,$i.Size); $i.Save("$PWD\$f") }
-          mkdir shots | Out-Null; Shot 'shots\dialog.png'
-          $A=[System.Windows.Automation.AutomationElement]; $T=[System.Windows.Automation.TreeScope]
-          $all=[System.Windows.Automation.Condition]::TrueCondition
-          foreach ($w in $A::RootElement.FindAll($T::Children,$all)) {
-            Write-Host "WINDOW $($w.Current.Name) [$($w.Current.ClassName)]"
-            foreach ($d in $w.FindAll($T::Descendants,$all)) { if ($d.Current.Name -and $d.Current.ControlType.ProgrammaticName -match 'Window|ListItem|Button|ComboBox') { Write-Host "   $($d.Current.ControlType.ProgrammaticName) $($d.Current.Name) [$($d.Current.ClassName)]" } }
-          }
-          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 12; Shot 'shots\after.png'
-          Get-ChildItem C:\printed.pdf -ErrorAction SilentlyContinue | Out-Host; Copy-Item C:\printed.pdf shots -ErrorAction SilentlyContinue
-          exit 0
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: win-shots, path: shots }
-  mac:
-    runs-on: macos-15-intel
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '22' }
-      - run: |
-          for n in HP_LaserJet_Test Canon_Test Epson_Receipt_Test Zebra_Label_Test; do sudo lpadmin -p $n -E -v ipp://127.0.0.1:9/$n -m drv:///sample.drv/generic.ppd; done
-          lpstat -p
-          curl -fsSL -o a.dmg https://github.com/UJJAINDIA/JewelPro-releases/releases/latest/download/JewelPro-Mac-Intel.dmg
-          hdiutil attach a.dmg -mountpoint /tmp/m; cp -R /tmp/m/*.app /tmp/; APP=$(ls -d /tmp/*.app); xattr -cr "$APP"
-          "$APP/Contents/MacOS/"* --remote-debugging-port=9222 > app.log 2>&1 &
-          sleep 60; node cdp.mjs || tail -20 app.log; sleep 10
-          mkdir shots; screencapture -x shots/dialog.png || true
-          osascript -e 'tell application "System Events" to get entire contents of windows of (first process whose frontmost is true)' | tr ',' '\n' | head -60 || true
-          osascript -e 'tell application "System Events" to tell (first process whose frontmost is true) to click pop up button 1 of sheet 1 of window 1' || true
-          sleep 3; screencapture -x shots/printers.png || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: mac-shots, path: shots }
+          Measure-Command { powershell -NoProfile -Command "Get-CimInstance Win32_Printer | Select Name,WorkOffline,PrinterStatus,Default,PortName,DriverName | ConvertTo-Json -Compress" | Out-Host } | Select TotalSeconds
+          powershell -NoProfile -Command "Get-CimInstance Win32_PnPEntity | Where-Object { `$_.PNPClass -in 'Ports','USB','HIDClass','Keyboard','Printer' } | Select Name,PNPClass,Manufacturer,PNPDeviceID | ConvertTo-Json -Compress"
+      - if: runner.os == 'macOS'
+        run: |
+          sudo lpadmin -p HP_Test -E -v ipp://127.0.0.1:9/x -m drv:///sample.drv/generic.ppd; lpstat -p -d; lpstat -l -p; LC_ALL=C lpstat -v; ls /dev/cu.*; time system_profiler SPUSBDataType -json | head -60
