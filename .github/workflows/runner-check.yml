@@ -1,0 +1,14 @@
+name: Runner check
+on:
+  push:
+    branches: [runner-check]
+permissions: {}
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    steps:
+      - run: echo ok
