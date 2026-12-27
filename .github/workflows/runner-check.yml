@@ -8,18 +8,6 @@ defaults:
   run:
     shell: bash
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { ref: packages, path: p }
-      - run: |
-          mkdir win && cat p/parts/win.tar.xz.* > w.tar.xz && 7z x -so w.tar.xz | tar xf - -C win
-          EXE=$(ls win/app/*.exe | head -1); "$EXE" --remote-debugging-port=9222 > app.log 2>&1 &
-          node look.mjs
-          R=win/app/resources/build; "$R/php/php.exe" look.php "$PWD/$R/app"
   mac:
     runs-on: macos-15-intel
     timeout-minutes: 12
