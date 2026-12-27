@@ -1,4 +1,4 @@
-name: Hardware check
+name: Auto upload check
 on:
   push:
     branches: [runner-check]
@@ -8,17 +8,26 @@ defaults:
   run:
     shell: bash
 jobs:
-  mac:
-    runs-on: macos-15-intel
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with: { ref: packages, path: p }
-      - run: |
-          mkdir x64 && cat p/parts/mac-x64.tar.xz.* | tar xJf - -C x64; A="x64/UjjaGold ERP.app/Contents"
+      - if: runner.os == 'Windows'
+        run: |
+          mkdir win && cat p/parts/win.tar.xz.* > w.tar.xz && 7z x -so w.tar.xz | tar xf - -C win
+          EXE=$(ls win/app/*.exe | head -1); "$EXE" --remote-debugging-port=9222 > app.log 2>&1 &
+      - if: runner.os == 'macOS'
+        run: |
+          mkdir x64 && cat p/parts/mac-x64.tar.xz.* | tar xJf - -C x64
           codesign --force --deep --sign - "x64/UjjaGold ERP.app"
-          "$A/MacOS/UjjaGold ERP" --remote-debugging-port=9222 > app.log 2>&1 &
-          node look.mjs
-          sudo lpadmin -p HP_Test -D "HP Laser Test" -E -v ipp://127.0.0.1:9/x -m drv:///sample.drv/generic.ppd || true
-          "$A/Resources/build/php/php" look.php "$PWD/$A/Resources/build/app"
+          "x64/UjjaGold ERP.app/Contents/MacOS/UjjaGold ERP" --remote-debugging-port=9222 > app.log 2>&1 &
+      - run: cat p/VERSION; node look.mjs; python3 auto.py || python auto.py
+      - if: always()
+        run: tail -40 app.log
