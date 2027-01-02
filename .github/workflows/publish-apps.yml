@@ -1,0 +1,177 @@
+name: Publish apps
+
+# Turns the unpacked builds on this branch into the Windows installer and Mac disk images, starts them once,
+# and publishes one release when everything works. Uses no secrets.
+on:
+  push:
+    branches: [packages]
+    paths: [VERSION]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-apps
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Make the installer
+        run: |
+          mkdir win out && cat parts/win.tar.xz.* > win.tar.xz
+          7z x -so win.tar.xz | tar xf - -C win
+          cd win/electron && npm ci --ignore-scripts --no-audit --no-fund
+          export NATIVEPHP_DEEPLINK_SCHEME= NATIVEPHP_BUILDING=1 APP_PATH="$PWD" NATIVEPHP_BUILD_PATH="$PWD/build" APP_URL=https://jewelpro.onrender.com
+          export NATIVEPHP_APP_ID=ae.jewelpro.desktop NATIVEPHP_APP_NAME="UjjaGold ERP" NATIVEPHP_APP_FILENAME=ujjagold-erp NATIVEPHP_APP_AUTHOR="UjjaGold ERP"
+          export NATIVEPHP_APP_VERSION="$(cat ../../VERSION)" NATIVEPHP_UPDATER_ENABLED=true
+          export NATIVEPHP_UPDATER_CONFIG='{"provider":"github","owner":"UJJAINDIA","repo":"JewelPro-releases","vPrefixedTagName":true,"private":false,"channel":"latest","releaseType":"release"}'
+          node node_modules/electron-builder/cli.js --win nsis --x64 --prepackaged ../app -p never --config electron-builder.mjs
+          D=nativephp/electron/dist; ls -la "$D"; cat "$D/latest.yml"
+          NAME=$(perl -ne 'print $1 if /^path:\s*(\S+)/' "$D/latest.yml"); test -n "$NAME"
+          EXE=$(ls "$D"/*-setup.exe); O=../../out
+          cp "$EXE" "$O/$NAME"; cp "$EXE.blockmap" "$O/$NAME.blockmap"; cp "$EXE" "$O/JewelPro-Windows-Setup.exe"; cp "$D/latest.yml" "$O/"
+      # The last release is installed and started, then the new one over it: same data, updated tables.
+      - name: Try the update
+        shell: pwsh
+        run: |
+          $old = "$env:RUNNER_TEMP\old.exe"
+          Invoke-WebRequest "https://github.com/UJJAINDIA/JewelPro-releases/releases/latest/download/JewelPro-Windows-Setup.exe" -OutFile $old
+          function Start-Installed($setup) {
+            Start-Process $setup -ArgumentList '/S' -Wait
+            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter *.exe | Where-Object { $_.Name -match '^(jewelpro|ujjagold-erp)\.exe$' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $exe) { Get-ChildItem "$env:LOCALAPPDATA\Programs" -Depth 2 | Out-Host; throw "The app is not installed" }
+            Write-Host "Starting $($exe.FullName) $($exe.VersionInfo.ProductVersion)"
+            Start-Process $exe.FullName
+            Start-Sleep 75
+            $php = Get-CimInstance Win32_Process -Filter "Name='php.exe'"
+            $php | ForEach-Object { Write-Host $_.CommandLine }
+            if (-not $php) { throw "The app did not start" }
+            foreach ($port in (Get-NetTCPConnection -State Listen | Where-Object { $_.OwningProcess -in $php.ProcessId }).LocalPort | Select-Object -Unique) {
+              try { $r = Invoke-WebRequest "http://127.0.0.1:$port/desktop/setup" -TimeoutSec 30 -SkipHttpErrorCheck; Write-Host "Port $port answers $($r.StatusCode)" } catch { Write-Host "Port $port $_" }
+            }
+            Get-Process php, jewelpro, ujjagold-erp -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 5
+          }
+          Start-Installed $old
+          Get-ChildItem $env:APPDATA -Directory | Select-Object Name | Out-Host
+          $db = "$env:APPDATA\jewelpro\database\database.sqlite"
+          if (-not (Test-Path $db)) { throw "The last release has no database at $db" }
+          $made = (Get-Item $db).CreationTimeUtc
+          Start-Installed "out\JewelPro-Windows-Setup.exe"
+          if ((Get-Item $db).CreationTimeUtc -ne $made) { throw "The database was replaced" }
+          if (Test-Path "$env:APPDATA\ujjagold-erp\database") { throw "The new version uses another data folder" }
+          # Every migration in the new version must have run on the old database.
+          $files = (Get-ChildItem win\app\resources\build\app\database\migrations -Filter *.php).Count
+          Set-Content check.py "import sqlite3,sys; n=sqlite3.connect(sys.argv[1]).execute('select count(*) from migrations').fetchone()[0]; print('Updates run:', n, 'of', sys.argv[2]); sys.exit(0 if n >= int(sys.argv[2]) else 1)"
+          python check.py $db $files
+          if ($LASTEXITCODE) { throw "The database was not updated" }
+      # Installing over it keeps the data. Uninstalling removes it, but not while work waits for the cloud.
+      - name: Try to uninstall
+        shell: pwsh
+        run: |
+          $data = "$env:APPDATA\jewelpro"; $db = "$data\database\database.sqlite"
+          function Uninstall {
+            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter "Uninstall*.exe" | Select-Object -First 1
+            if (-not $exe) { throw "No uninstaller" }
+            $p = Start-Process $exe.FullName -ArgumentList '/S' -PassThru -Wait; Start-Sleep 20; Write-Host "Uninstaller ended with $($p.ExitCode)"
+          }
+          Start-Process "out\JewelPro-Windows-Setup.exe" -ArgumentList '/S' -Wait; Start-Sleep 5
+          if (-not (Test-Path $db)) { throw "Installing again removed the data" }
+          Set-Content wait.py @'
+          import sqlite3, sys
+          c = sqlite3.connect(sys.argv[1]); c.create_function('ujjagold_app', 0, lambda: 1)
+          c.execute('delete from sync_outbox'); c.execute("delete from sync_state where key='token'")
+          if sys.argv[2] == 'yes':
+              c.execute("insert into sync_state(key,value) values('token','1')")
+              c.execute("insert into sync_outbox(table_name,row_id,op,created_at) values('customers',1,'upsert','2026-01-01')")
+          c.commit()
+          '@
+          python wait.py $db yes; if ($LASTEXITCODE) { throw "wait.py" }
+          Uninstall
+          if (-not (Test-Path $db)) { throw "Work that was not uploaded is gone" }
+          $app = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter ujjagold-erp.exe | Select-Object -First 1
+          if (-not $app) { throw "The app is gone although work was waiting" }
+          # The same with the windows a person sees: Enter on "are you sure", then Enter on the warning, where No is chosen.
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+          function Show-Window($step) {
+            foreach ($w in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', [Windows.Automation.Condition]::TrueCondition)) {
+              if ($w.Current.ClassName -eq '#32770') {
+                Write-Host "$step window: $($w.Current.Name)"
+                foreach ($t in $w.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) { Write-Host "   $($t.Current.Name)" }
+                $w.SetFocus(); [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+              }
+            }
+          }
+          try {
+            Start-Process (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter "Uninstall*.exe" | Select-Object -First 1).FullName
+            Start-Sleep 8; Show-Window "First"; Start-Sleep 25; Show-Window "Second"; Start-Sleep 5
+          } catch { Write-Host "The windows could not be read: $_" }
+          if (-not (Test-Path $db)) { throw "No was chosen and the data is gone" }
+          python wait.py $db no; if ($LASTEXITCODE) { throw "wait.py" }
+          Start-Process $app.FullName; Start-Sleep 40 # uninstalled while it runs
+          Uninstall
+          Get-ChildItem $data -Recurse -ErrorAction SilentlyContinue | Select-Object -First 10 FullName | Out-Host
+          if (Test-Path $data) { throw "The data is still on the computer" }
+          if (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter ujjagold-erp.exe) { throw "The app is still there" }
+          Write-Host "Uninstall works"
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: out/*, if-no-files-found: error, compression-level: 0, retention-days: 1 }
+
+  mac:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Make the disk images
+        run: |
+          mkdir out
+          for a in arm64:AppleChip x64:Intel; do
+            arch=${a%:*}; mkdir "$arch"; cat parts/mac-$arch.tar.xz.* | tar xJf - -C "$arch"
+            app="$arch/UjjaGold ERP.app"
+            codesign --force --sign - "$app/Contents/Resources/build/php/php"
+            codesign --force --deep --sign - "$app"
+            codesign --verify --deep --strict "$app"
+            ln -s /Applications "$arch/Applications"
+            for try in 1 2 3; do hdiutil create -volname "UjjaGold ERP" -srcfolder "$arch" -format UDZO -ov "out/JewelPro-Mac-${a#*:}.dmg" && break; sleep 10; done
+          done
+          ls -la out
+      - name: Start the Intel app
+        run: |
+          "x64/UjjaGold ERP.app/Contents/MacOS/UjjaGold ERP" > app.log 2>&1 &
+          sleep 75; tail -30 app.log
+          pgrep -lf build/php/php
+          DB="$HOME/Library/Application Support/jewelpro/database/database.sqlite"
+          sqlite3 "$DB" "select count(*) from migrations" | grep -x "$(ls "x64/UjjaGold ERP.app/Contents/Resources/build/app/database/migrations"/*.php | wc -l | tr -d ' ')"
+      - uses: actions/upload-artifact@v4
+        with: { name: mac, path: out/*, if-no-files-found: error, compression-level: 0, retention-days: 1 }
+
+  publish:
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { sparse-checkout: VERSION, sparse-checkout-cone-mode: false }
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - name: Publish
+        run: |
+          V="$(cat VERSION)"; ls -la out
+          for f in latest.yml JewelPro-Windows-Setup.exe JewelPro-Mac-AppleChip.dmg JewelPro-Mac-Intel.dmg; do test -s "out/$f"; done
+          # A draft until every file is there, so downloads and automatic updates never see half a release.
+          gh release create "v$V" out/* --draft --target main --title "$V" --notes "UjjaGold ERP offline app for Windows and Mac."
+          gh release edit "v$V" --draft=false --latest
