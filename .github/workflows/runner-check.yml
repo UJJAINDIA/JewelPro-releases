@@ -1,12 +1,9 @@
-name: Auto upload check
+name: Disk lock check
 on:
   push:
     branches: [runner-check]
 permissions:
   contents: read
-defaults:
-  run:
-    shell: bash
 jobs:
   look:
     strategy:
@@ -14,20 +11,8 @@ jobs:
       matrix:
         os: [windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { ref: packages, path: p }
-      - if: runner.os == 'Windows'
-        run: |
-          mkdir win && cat p/parts/win.tar.xz.* > w.tar.xz && 7z x -so w.tar.xz | tar xf - -C win
-          EXE=$(ls win/app/*.exe | head -1); "$EXE" --remote-debugging-port=9222 > app.log 2>&1 &
-      - if: runner.os == 'macOS'
-        run: |
-          mkdir x64 && cat p/parts/mac-x64.tar.xz.* | tar xJf - -C x64
-          codesign --force --deep --sign - "x64/UjjaGold ERP.app"
-          "x64/UjjaGold ERP.app/Contents/MacOS/UjjaGold ERP" --remote-debugging-port=9222 > app.log 2>&1 &
-      - run: cat p/VERSION; node look.mjs; python3 auto.py || python auto.py
-      - if: always()
-        run: tail -40 app.log
+      - run: python disk.py || python3 disk.py
+        shell: bash
